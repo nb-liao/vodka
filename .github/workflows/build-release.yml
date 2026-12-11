@@ -1,0 +1,156 @@
+name: build-release
+
+# Builds the portable Windows x64 release (vodka.exe + vodka-launcher.exe) with the
+# project's own scripts/build-release.ps1, so the build ID, version checks, shader
+# packaging and SHA256SUMS all match what upstream publishes.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref_name:
+        description: 'Ref to build (tag/branch/SHA). Empty = the dispatched ref.'
+        required: false
+        type: string
+  push:
+    branches:
+      - 'ci/build-v0.5.5'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CARGO_NET_RETRY: '10'
+  CARGO_HTTP_TIMEOUT: '120'
+
+jobs:
+  build:
+    name: Windows x64 release
+    runs-on: windows-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref_name || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Runner info
+        shell: pwsh
+        run: |
+          Write-Host "OS: $([System.Environment]::OSVersion.VersionString)"
+          Write-Host "CPU: $((Get-CimInstance Win32_Processor).Name)"
+          Write-Host "RAM: $([math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1)) GiB"
+          Write-Host "Commit: $(git rev-parse HEAD)"
+          Write-Host "Describe: $(git describe --tags --always)"
+          Get-PSDrive C | Select-Object @{n = 'UsedGiB'; e = { [math]::Round($_.Used / 1GB, 1) } },
+                                      @{n = 'FreeGiB'; e = { [math]::Round($_.Free / 1GB, 1) } } | Format-List
+          nproc
+
+      # rust-toolchain.toml pins 1.98.1 with the msvc target; install it explicitly so the
+      # first cargo call does not have to download it mid-build.
+      - name: Install Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc --component rustfmt --component clippy
+          rustup default 1.98.1
+          rustc --version --verbose
+          cargo --version
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: '10'
+          run_install: false
+
+      - name: Verify pnpm and node
+        shell: pwsh
+        run: |
+          node --version
+          pnpm --version
+
+      # scripts/build-release.ps1 looks for dxc.exe in the Windows Kits, then the Vulkan SDK,
+      # then PATH. Resolve it here so a missing compiler fails in seconds, not after LTO.
+      - name: Resolve DXC
+        shell: pwsh
+        run: |
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $candidates = @()
+          foreach ($root in @($kits, 'C:\VulkanSDK')) {
+            if (-not (Test-Path -LiteralPath $root)) { continue }
+            $relative = if ($root -eq $kits) { 'x64\dxc.exe' } else { 'Bin\dxc.exe' }
+            $versions = Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
+              Where-Object Name -Match '^\d+\.\d+(\.\d+){0,2}$' |
+              Sort-Object { [version]$_.Name } -Descending
+            foreach ($version in $versions) {
+              $candidate = Join-Path $version.FullName $relative
+              if (Test-Path -LiteralPath $candidate -PathType Leaf) { $candidates += $candidate }
+            }
+          }
+          if (-not $candidates) {
+            $onPath = Get-Command dxc.exe -CommandType Application -ErrorAction SilentlyContinue
+            if ($onPath) { $candidates += $onPath.Source }
+          }
+          if (-not $candidates) { throw 'dxc.exe not found: no Windows 10/11 SDK version directory contains x64\dxc.exe.' }
+          $dxc = $candidates[0]
+          & $dxc -help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "dxc failed to start at '$dxc'." }
+          "DXC=$dxc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Using DXC: $dxc"
+          & $dxc -version 2>&1 | Select-Object -First 3
+
+      - name: Build release package
+        shell: pwsh
+        run: |
+          # The script refuses a dirty checkout and mismatched versions; it produces
+          # dist\vodka-win64.zip, dist\vodka-win64\ and dist\SHA256SUMS.txt.
+          ./scripts/build-release.ps1
+
+      - name: Show build output
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path dist) {
+            Get-ChildItem dist -Recurse -Depth 1 |
+              Select-Object FullName, @{n = 'MiB'; e = { [math]::Round($_.Length / 1MB, 2) } } |
+              Format-Table -AutoSize
+            if (Test-Path dist\SHA256SUMS.txt) { Get-Content dist\SHA256SUMS.txt }
+          } else {
+            Write-Host 'No dist directory was produced.'
+          }
+          Get-PSDrive C | Select-Object @{n = 'FreeGiB'; e = { [math]::Round($_.Free / 1GB, 1) } } | Format-List
+
+      - name: Upload release package
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-win64-${{ github.ref_name }}
+          path: |
+            dist/vodka-win64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+      - name: Upload cargo log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ github.ref_name }}
+          path: |
+            dist/*.log
+            target/**/*.log
+          if-no-files-found: ignore
+          retention-days: 7
