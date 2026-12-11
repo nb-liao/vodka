@@ -109,7 +109,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "dxc failed to start at '$dxc'." }
           "DXC=$dxc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "Using DXC: $dxc"
-          & $dxc -version 2>&1 | Select-Object -First 3
 
       - name: Build release package
         shell: pwsh
