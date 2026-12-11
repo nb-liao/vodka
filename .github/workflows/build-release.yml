@@ -131,11 +131,19 @@ jobs:
           }
           Get-PSDrive C | Select-Object @{n = 'FreeGiB'; e = { [math]::Round($_.Free / 1GB, 1) } } | Format-List
 
+      - name: Artifact name
+        shell: pwsh
+        run: |
+          # Branch refs contain '/', which upload-artifact rejects on every OS.
+          $ref = '${{ github.ref_name }}' -replace '[^A-Za-z0-9._-]', '-'
+          "ARTIFACT_NAME=vodka-win64-$ref" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Artifact: vodka-win64-$ref"
+
       - name: Upload release package
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: vodka-win64-${{ github.ref_name }}
+          name: ${{ env.ARTIFACT_NAME }}
           path: |
             dist/vodka-win64.zip
             dist/SHA256SUMS.txt
@@ -147,7 +155,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: build-logs-${{ github.ref_name }}
+          name: build-logs-${{ github.run_id }}
           path: |
             dist/*.log
             target/**/*.log
