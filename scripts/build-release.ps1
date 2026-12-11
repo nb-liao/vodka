@@ -76,11 +76,16 @@ function Assert-BuildId([string]$Name, [byte[]]$Bytes, [string]$Expected) {
 }
 
 # Runs a native command in a folder with extra environment variables, restoring them after.
+# A variable that was unset has to be *deleted* when restoring, not set to an empty string:
+# PowerShell binds $null to an empty string for string parameters, and cargo rejects an empty
+# CARGO_PROFILE_RELEASE_CODEGEN_UNITS ("cannot parse integer from empty string"), which is
+# exactly what the launcher's build hit after the main build restored its profile overrides.
 function Invoke-Build([string]$Dir, [hashtable]$Env, [scriptblock]$Command) {
     $previous = @{}
     foreach ($name in $Env.Keys) {
         $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
-        [Environment]::SetEnvironmentVariable($name, $Env[$name], 'Process')
+        $value = if ($null -eq $Env[$name]) { [NullString]::Value } else { $Env[$name] }
+        [Environment]::SetEnvironmentVariable($name, $value, 'Process')
     }
     Push-Location -LiteralPath $Dir
     # cargo and pnpm report progress on stderr; with output redirected, Windows PowerShell
@@ -92,7 +97,8 @@ function Invoke-Build([string]$Dir, [hashtable]$Env, [scriptblock]$Command) {
     } finally {
         Pop-Location
         foreach ($name in $previous.Keys) {
-            [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+            $value = if ($null -eq $previous[$name]) { [NullString]::Value } else { $previous[$name] }
+            [Environment]::SetEnvironmentVariable($name, $value, 'Process')
         }
     }
 }
